@@ -1,115 +1,49 @@
-name: BetterCraft Windows Build
-
-on:
-  workflow_dispatch:
-  push:
-    paths:
-      - 'betterCraft_AutoScreenResolution.zip'
-      - '.github/workflows/build-windows.yml'
-
-permissions:
-  contents: read
-
-jobs:
-  build:
-    name: Build BetterCraft for Windows
-    runs-on: windows-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Verify source ZIP
-        shell: pwsh
-        run: |
-          $zip = "betterCraft_AutoScreenResolution.zip"
-
-          if (!(Test-Path $zip)) {
-              throw "Source ZIP not found: $zip"
-          }
-
-          Write-Host "Source ZIP found."
-
-      - name: Extract source ZIP
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path extracted | Out-Null
-
-          Expand-Archive `
-            -LiteralPath "betterCraft_AutoScreenResolution.zip" `
-            -DestinationPath "extracted" `
-            -Force
-
-          $main = Get-ChildItem extracted -Filter main.cpp -Recurse |
-            Where-Object { $_.FullName -match '[\\/]betterCraft[\\/]main\.cpp$' } |
-            Select-Object -First 1
-
-          if (!$main) {
-              $main = Get-ChildItem extracted -Filter main.cpp -Recurse |
-                Select-Object -First 1
-          }
-
-          if (!$main) {
-              throw "main.cpp was not found inside the ZIP."
-          }
-
-          $project = $main.Directory.FullName
-
-          "PROJECT_DIR=$project" | Out-File -FilePath $env:GITHUB_ENV -Append
-
-          Write-Host "Project directory: $project"
-
-      - name: Install Windows build dependencies
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW64
-          update: true
-          install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-SDL2
-            mingw-w64-x86_64-glew
-            mingw-w64-x86_64-pkg-config
-            mingw-w64-x86_64-make
-            zip
-            unzip
-
-      - name: Apply Windows compatibility patches
+ - name: Apply Windows compatibility patches
         shell: pwsh
         run: |
           $root = $env:PROJECT_DIR
 
-          # Create Windows compatibility header.
-          @'
+          # Windows compatibility header
+          $header = @'
           #pragma once
-
           #ifndef NOMINMAX
           #define NOMINMAX
           #endif
-
           #include <windows.h>
           #include <direct.h>
           #include <GL/glew.h>
-
           #undef near
           #undef far
-
           #define mkdir(path, mode) _mkdir(path)
-          '@ | Set-Content "$root/win_compat.h"
+          '@
 
-          # Replace OpenGL headers in the temporary Windows build.
-          Get-ChildItem $root -Recurse -Include *.h,*.cpp |
+          Set-Content "$root/win_compat.h" $header
+
+          # Replace OpenGL headers in temporary build copy
+          Get-ChildItem $root -Recurse -File -Include *.h,*.cpp |
           ForEach-Object {
               $file = $_.FullName
               $content = Get-Content $file -Raw
 
-              $content = $content -replace '#include\s*<GLES3/gl3\.h>', '#include <GL/glew.h>'
-              $content = $content -replace '#include\s*<SDL2/SDL_opengl\.h>', '#include <GL/glew.h>'
-              $content = $content -replace '#include\s*<SDL2/SDL_opengl_glext\.h>', ''
+              $content = $content.Replace(
+                  '#include <GLES3/gl3.h>',
+                  '#include <GL/glew.h>'
+              )
+
+              $content = $content.Replace(
+                  '#include <SDL2/SDL_opengl.h>',
+                  '#include <GL/glew.h>'
+              )
+
+              $content = $content.Replace(
+                  '#include <SDL2/SDL_opengl_glext.h>',
+                  ''
+              )
 
               Set-Content -Path $file -Value $content
           }
 
-          # Make logger compatible with Windows.
+          # Windows logger compatibility
           $logger = Join-Path $root "logger.h"
 
           if (Test-Path $logger) {
@@ -132,29 +66,10 @@ jobs:
               Set-Content $logger $content
           }
 
-          # Protect Linux-only priority code.
-          $horizon = Join-Path $root "rendering/horizon.h"
-
-          if (Test-Path $horizon) {
-              $content = Get-Content $horizon -Raw
-
-              $content = $content -replace '(?m)^(\s*#include\s*<sys/resource\.h>\s*)$', '#ifndef _WIN32' + "`n" + '$1' + "`n#endif"
-
-              $content = [regex]::Replace(
-                  $content,
-                  '(?m)^([ \t]*)(setpriority\s*\([^;]*;)',
-                  '$1#ifndef _WIN32' + "`n" + '$1$2' + "`n" + '$1#endif"
-              )
-
-              Set-Content $horizon $content
-          }
-
-          # Replace the crash guard only in the temporary Windows build.
-          @'
+          # Windows crash guard
+          $crash = @'
           #pragma once
-
           #ifdef _WIN32
-
           #include <windows.h>
           #include <cstdio>
           #include <cstdlib>
@@ -169,34 +84,22 @@ jobs:
 
               inline LONG WINAPI handler(EXCEPTION_POINTERS* p) {
                   FILE* f = fopen("betterCraft.log", "a");
-
                   if (f) {
-                      fprintf(
-                          f,
-                          "[CRASH] Exception: 0x%08lX Stage: %s\n",
-                          p->ExceptionRecord->ExceptionCode,
-                          currentStage
-                      );
-
+                      fprintf(f, "[CRASH] Exception: 0x%08lX Stage: %s\n",
+                              p->ExceptionRecord->ExceptionCode,
+                              currentStage);
                       fclose(f);
                   }
-
                   return EXCEPTION_EXECUTE_HANDLER;
               }
 
               inline void terminateHandler() {
                   FILE* f = fopen("betterCraft.log", "a");
-
                   if (f) {
-                      fprintf(
-                          f,
-                          "[CRASH] Unhandled C++ exception. Stage: %s\n",
-                          currentStage
-                      );
-
+                      fprintf(f, "[CRASH] Unhandled exception. Stage: %s\n",
+                              currentStage);
                       fclose(f);
                   }
-
                   abort();
               }
 
@@ -205,129 +108,9 @@ jobs:
                   std::set_terminate(terminateHandler);
               }
           }
-
           #endif
-          '@ | Set-Content "$root/crash_guard.h"
-
-      - name: Initialize GLEW
-        shell: pwsh
-        run: |
-          $main = Join-Path $env:PROJECT_DIR "main.cpp"
-          $content = Get-Content $main -Raw
-
-          if ($content -notmatch 'glewInit\s*\(') {
-              $pattern = 'SDL_GL_MakeCurrent\s*\(\s*window\s*,\s*context\s*\)\s*;'
-
-              if ($content -notmatch $pattern) {
-                  throw "Could not find SDL_GL_MakeCurrent(window, context) in main.cpp. GLEW initialization location needs adjustment."
-              }
-
-              $init = @'
-          SDL_GL_MakeCurrent(window, context);
-
-          glewExperimental = GL_TRUE;
-
-          if (glewInit() != GLEW_OK) {
-              SDL_Log("GLEW initialization failed");
-              return 1;
-          }
-
-          glGetError();
           '@
 
-              $content = [regex]::Replace(
-                  $content,
-                  $pattern,
-                  [System.Text.RegularExpressions.MatchEvaluator]{
-                      param($match)
-                      return $init
-                  },
-                  1
-              )
+          Set-Content "$root/crash_guard.h" $crash
 
-              Set-Content $main $content
-          }
-
-      - name: Build Windows executable
-        shell: msys2 {0}
-        run: |
-          cd "$PROJECT_DIR"
-
-          echo "Project: $PWD"
-          echo "Compiler:"
-          g++ --version
-
-          mkdir -p build
-
-          mapfile -t SOURCES < <(
-            find . -type f -name "*.cpp" \
-              ! -path "./build/*" \
-              ! -path "./.git/*"
-          )
-
-          if [ ${#SOURCES[@]} -eq 0 ]; then
-            echo "No C++ source files found."
-            exit 1
-          fi
-
-          echo "Found ${#SOURCES[@]} C++ files."
-
-          g++ \
-            -std=c++17 \
-            -O2 \
-            -DNDEBUG \
-            -D_WIN32 \
-            -include win_compat.h \
-            "${SOURCES[@]}" \
-            -o build/BetterCraft.exe \
-            $(pkg-config --cflags --libs sdl2) \
-            -lglew32 \
-            -lopengl32 \
-            -lgdi32 \
-            -lwinmm \
-            -limm32 \
-            -lsetupapi \
-            -lversion \
-            -static-libgcc \
-            -static-libstdc++
-
-      - name: Prepare release folder
-        shell: pwsh
-        run: |
-          $root = $env:PROJECT_DIR
-          $dist = "release/BetterCraft"
-
-          New-Item -ItemType Directory -Force -Path $dist | Out-Null
-
-          Copy-Item "$root/*" $dist -Recurse -Force
-
-          if (!(Test-Path "$dist/build/BetterCraft.exe")) {
-              throw "Executable was not generated."
-          }
-
-          # Copy runtime DLL dependencies.
-          $dlls = @(
-              "SDL2.dll",
-              "libwinpthread-1.dll",
-              "libgcc_s_seh-1.dll",
-              "libstdc++-6.dll",
-              "glew32.dll"
-          )
-
-          foreach ($dll in $dlls) {
-              $source = "C:/msys64/mingw64/bin/$dll"
-
-              if (Test-Path $source) {
-                  Copy-Item $source $dist -Force
-              }
-          }
-
-          Write-Host "Release folder prepared."
-
-      - name: Upload Windows build
-        uses: actions/upload-artifact@v4
-        with:
-          name: BetterCraft-Windows
-          path: release/BetterCraft/
-          if-no-files-found: error
-          retention-days: 14
+          Write-Host "Windows compatibility patches applied."
