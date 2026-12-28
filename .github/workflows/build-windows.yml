@@ -3,25 +3,63 @@ name: BetterCraft Windows Build
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
-      - master
+    paths:
+      - 'betterCraft_AutoScreenResolution.zip'
+      - '.github/workflows/build-windows.yml'
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build BetterCraft EXE
+    name: Build BetterCraft for Windows
     runs-on: windows-latest
 
     steps:
-      # 1. Checkout
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Install compiler, SDL2 and GLEW
-      - name: Install MSYS2 dependencies
+      - name: Verify source ZIP
+        shell: pwsh
+        run: |
+          $zip = "betterCraft_AutoScreenResolution.zip"
+
+          if (!(Test-Path $zip)) {
+              throw "Source ZIP not found: $zip"
+          }
+
+          Write-Host "Source ZIP found."
+
+      - name: Extract source ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path extracted | Out-Null
+
+          Expand-Archive `
+            -LiteralPath "betterCraft_AutoScreenResolution.zip" `
+            -DestinationPath "extracted" `
+            -Force
+
+          $main = Get-ChildItem extracted -Filter main.cpp -Recurse |
+            Where-Object { $_.FullName -match '[\\/]betterCraft[\\/]main\.cpp$' } |
+            Select-Object -First 1
+
+          if (!$main) {
+              $main = Get-ChildItem extracted -Filter main.cpp -Recurse |
+                Select-Object -First 1
+          }
+
+          if (!$main) {
+              throw "main.cpp was not found inside the ZIP."
+          }
+
+          $project = $main.Directory.FullName
+
+          "PROJECT_DIR=$project" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+          Write-Host "Project directory: $project"
+
+      - name: Install Windows build dependencies
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
@@ -30,31 +68,17 @@ jobs:
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-SDL2
             mingw-w64-x86_64-glew
+            mingw-w64-x86_64-pkg-config
+            mingw-w64-x86_64-make
+            zip
+            unzip
 
-      # 3. Extract original ZIP
-      - name: Extract BetterCraft
+      - name: Apply Windows compatibility patches
         shell: pwsh
         run: |
-          $zip = "betterCraft_AutoScreenResolution.zip"
+          $root = $env:PROJECT_DIR
 
-          if (!(Test-Path $zip)) {
-              throw "BetterCraft ZIP not found!"
-          }
-
-          Expand-Archive $zip extracted -Force
-
-          if (!(Test-Path "extracted/betterCraft/main.cpp")) {
-              throw "main.cpp not found!"
-          }
-
-      # 4. Apply temporary Windows compatibility patches
-      - name: Apply Windows compatibility
-        shell: pwsh
-        run: |
-
-          $root = "extracted/betterCraft"
-
-          # Windows compatibility header
+          # Create Windows compatibility header.
           @'
           #pragma once
 
@@ -64,52 +88,68 @@ jobs:
 
           #include <windows.h>
           #include <direct.h>
+          #include <GL/glew.h>
 
           #undef near
           #undef far
 
           #define mkdir(path, mode) _mkdir(path)
-
-          #include <GL/glew.h>
-
-          #define glDepthRangef glDepthRange
-          #define glInvalidateFramebuffer(...) ((void)0)
-
           '@ | Set-Content "$root/win_compat.h"
 
-          # Replace OpenGL includes in all C++ files.
+          # Replace OpenGL headers in the temporary Windows build.
           Get-ChildItem $root -Recurse -Include *.h,*.cpp |
           ForEach-Object {
-
               $file = $_.FullName
               $content = Get-Content $file -Raw
 
-              $content = $content -replace `
-                  '#include\s*<GLES3/gl3.h>', `
-                  '#ifdef __ANDROID__`n#include <GLES3/gl3.h>`n#else`n#include <GL/glew.h>`n#endif'
+              $content = $content -replace '#include\s*<GLES3/gl3\.h>', '#include <GL/glew.h>'
+              $content = $content -replace '#include\s*<SDL2/SDL_opengl\.h>', '#include <GL/glew.h>'
+              $content = $content -replace '#include\s*<SDL2/SDL_opengl_glext\.h>', ''
 
-              $content = $content -replace `
-                  '#include\s*<SDL2/SDL_opengl.h>', `
-                  '#ifdef __ANDROID__`n#include <GLES3/gl3.h>`n#else`n#include <GL/glew.h>`n#endif'
-
-              $content = $content -replace `
-                  '#include\s*<SDL2/SDL_opengl_glext.h>', ''
-
-              Set-Content $file $content
+              Set-Content -Path $file -Value $content
           }
 
-          # Fix logger POSIX include.
-          $logger = "$root/logger.h"
-          $content = Get-Content $logger -Raw
+          # Make logger compatible with Windows.
+          $logger = Join-Path $root "logger.h"
 
-          $content = $content.Replace(
-              '#include <unistd.h>',
-              '#ifdef _WIN32`n#include <direct.h>`n#define getcwd _getcwd`n#else`n#include <unistd.h>`n#endif'
-          )
+          if (Test-Path $logger) {
+              $content = Get-Content $logger -Raw
 
-          Set-Content $logger $content
+              $replacement = @'
+          #ifdef _WIN32
+          #include <direct.h>
+          #define getcwd _getcwd
+          #else
+          #include <unistd.h>
+          #endif
+          '@
 
-          # Replace Linux-only crash guard for Windows build.
+              $content = $content.Replace(
+                  '#include <unistd.h>',
+                  $replacement
+              )
+
+              Set-Content $logger $content
+          }
+
+          # Protect Linux-only priority code.
+          $horizon = Join-Path $root "rendering/horizon.h"
+
+          if (Test-Path $horizon) {
+              $content = Get-Content $horizon -Raw
+
+              $content = $content -replace '(?m)^(\s*#include\s*<sys/resource\.h>\s*)$', '#ifndef _WIN32' + "`n" + '$1' + "`n#endif"
+
+              $content = [regex]::Replace(
+                  $content,
+                  '(?m)^([ \t]*)(setpriority\s*\([^;]*;)',
+                  '$1#ifndef _WIN32' + "`n" + '$1$2' + "`n" + '$1#endif"
+              )
+
+              Set-Content $horizon $content
+          }
+
+          # Replace the crash guard only in the temporary Windows build.
           @'
           #pragma once
 
@@ -121,182 +161,173 @@ jobs:
           #include <exception>
 
           namespace CrashGuard {
+              inline const char* currentStage = "start";
 
-          inline const char* currentStage = "start";
-
-          inline void stage(const char* s) {
-              currentStage = s;
-          }
-
-          inline LONG WINAPI handler(EXCEPTION_POINTERS* p) {
-              FILE* f = fopen("betterCraft.log", "a");
-
-              if (f) {
-                  fprintf(f,
-                      "[CRASH] Exception: 0x%08lX Stage: %s\n",
-                      p->ExceptionRecord->ExceptionCode,
-                      currentStage);
-
-                  fclose(f);
+              inline void stage(const char* s) {
+                  currentStage = s;
               }
 
-              return EXCEPTION_EXECUTE_HANDLER;
-          }
+              inline LONG WINAPI handler(EXCEPTION_POINTERS* p) {
+                  FILE* f = fopen("betterCraft.log", "a");
 
-          inline void terminateHandler() {
-              FILE* f = fopen("betterCraft.log", "a");
+                  if (f) {
+                      fprintf(
+                          f,
+                          "[CRASH] Exception: 0x%08lX Stage: %s\n",
+                          p->ExceptionRecord->ExceptionCode,
+                          currentStage
+                      );
 
-              if (f) {
-                  fprintf(f,
-                      "[CRASH] Unhandled C++ exception. Stage: %s\n",
-                      currentStage);
-                  fclose(f);
+                      fclose(f);
+                  }
+
+                  return EXCEPTION_EXECUTE_HANDLER;
               }
 
-              abort();
-          }
+              inline void terminateHandler() {
+                  FILE* f = fopen("betterCraft.log", "a");
 
-          inline void install() {
-              SetUnhandledExceptionFilter(handler);
-              std::set_terminate(terminateHandler);
-          }
+                  if (f) {
+                      fprintf(
+                          f,
+                          "[CRASH] Unhandled C++ exception. Stage: %s\n",
+                          currentStage
+                      );
 
+                      fclose(f);
+                  }
+
+                  abort();
+              }
+
+              inline void install() {
+                  SetUnhandledExceptionFilter(handler);
+                  std::set_terminate(terminateHandler);
+              }
           }
 
           #endif
-
           '@ | Set-Content "$root/crash_guard.h"
 
-      # 5. Compile
-      - name: Compile BetterCraft
-        shell: msys2 {0}
-        run: |
-          cd extracted/betterCraft
-
-          g++ -std=c++17 -O2 -DNDEBUG \
-            -D_REENTRANT \
-            -include win_compat.h \
-            -I/mingw64/include/SDL2 \
-            main.cpp \
-            -o BetterCraft.exe \
-            -lmingw32 \
-            -lSDL2main \
-            -lSDL2 \
-            -lglew32 \
-            -lopengl32 \
-            -lwinmm \
-            -limm32 \
-            -lole32 \
-            -loleaut32 \
-            -lversion \
-            -luuid \
-            -pthread \
-            -static-libgcc \
-            -static-libstdc++
-
-          test -f BetterCraft.exe
-
-          echo "Compilation successful!"
-
-      # 6. Initialize GLEW after OpenGL context creation
-      # The source is patched temporarily before compilation.
-      - name: Add GLEW initialization
+      - name: Initialize GLEW
         shell: pwsh
         run: |
-          $file = "extracted/betterCraft/main.cpp"
-          $content = Get-Content $file -Raw
+          $main = Join-Path $env:PROJECT_DIR "main.cpp"
+          $content = Get-Content $main -Raw
 
-          $needle = 'SDL_GL_MakeCurrent(window,context);SDL_GL_SetSwapInterval(1);'
+          if ($content -notmatch 'glewInit\s*\(') {
+              $pattern = 'SDL_GL_MakeCurrent\s*\(\s*window\s*,\s*context\s*\)\s*;'
 
-          $replacement = @'
-          SDL_GL_MakeCurrent(window,context);
+              if ($content -notmatch $pattern) {
+                  throw "Could not find SDL_GL_MakeCurrent(window, context) in main.cpp. GLEW initialization location needs adjustment."
+              }
 
-          #ifndef __ANDROID__
+              $init = @'
+          SDL_GL_MakeCurrent(window, context);
+
           glewExperimental = GL_TRUE;
 
-          GLenum glewResult = glewInit();
-
-          if (glewResult != GLEW_OK) {
-              std::printf("GLEW failed: %s\n",
-                  glewGetErrorString(glewResult));
-
-              SDL_GL_DeleteContext(context);
-              SDL_DestroyWindow(window);
-              SDL_Quit();
+          if (glewInit() != GLEW_OK) {
+              SDL_Log("GLEW initialization failed");
               return 1;
           }
 
           glGetError();
-          #endif
-
-          SDL_GL_SetSwapInterval(1);
           '@
 
-          # This step is intentionally after compilation only if source
-          # initialization is already provided by another source patch.
-          # Verify that the insertion point exists.
-          if (!$content.Contains($needle)) {
-              throw "OpenGL context initialization point not found!"
+              $content = [regex]::Replace(
+                  $content,
+                  $pattern,
+                  [System.Text.RegularExpressions.MatchEvaluator]{
+                      param($match)
+                      return $init
+                  },
+                  1
+              )
+
+              Set-Content $main $content
           }
 
-          $content = $content.Replace($needle, $replacement)
-          Set-Content $file $content
-
-      # 7. Recompile with GLEW initialization included
-      - name: Final compile
+      - name: Build Windows executable
         shell: msys2 {0}
         run: |
-          cd extracted/betterCraft
+          cd "$PROJECT_DIR"
 
-          g++ -std=c++17 -O2 -DNDEBUG \
-            -D_REENTRANT \
+          echo "Project: $PWD"
+          echo "Compiler:"
+          g++ --version
+
+          mkdir -p build
+
+          mapfile -t SOURCES < <(
+            find . -type f -name "*.cpp" \
+              ! -path "./build/*" \
+              ! -path "./.git/*"
+          )
+
+          if [ ${#SOURCES[@]} -eq 0 ]; then
+            echo "No C++ source files found."
+            exit 1
+          fi
+
+          echo "Found ${#SOURCES[@]} C++ files."
+
+          g++ \
+            -std=c++17 \
+            -O2 \
+            -DNDEBUG \
+            -D_WIN32 \
             -include win_compat.h \
-            -I/mingw64/include/SDL2 \
-            main.cpp \
-            -o BetterCraft.exe \
-            -lmingw32 \
-            -lSDL2main \
-            -lSDL2 \
+            "${SOURCES[@]}" \
+            -o build/BetterCraft.exe \
+            $(pkg-config --cflags --libs sdl2) \
             -lglew32 \
             -lopengl32 \
+            -lgdi32 \
             -lwinmm \
             -limm32 \
-            -lole32 \
-            -loleaut32 \
+            -lsetupapi \
             -lversion \
-            -luuid \
-            -pthread \
             -static-libgcc \
             -static-libstdc++
 
-          test -f BetterCraft.exe
-
-      # 8. Bundle runtime
-      - name: Bundle dependencies
-        shell: msys2 {0}
-        run: |
-          cp /mingw64/bin/SDL2.dll extracted/betterCraft/
-          cp /mingw64/bin/glew32.dll extracted/betterCraft/
-
-          for dll in libwinpthread-1.dll libgcc_s_seh-1.dll libstdc++-6.dll; do
-              if [ -f "/mingw64/bin/$dll" ]; then
-                  cp "/mingw64/bin/$dll" extracted/betterCraft/
-              fi
-          done
-
-      # 9. Package
-      - name: Package Windows build
+      - name: Prepare release folder
         shell: pwsh
         run: |
-          Compress-Archive `
-            -Path extracted/betterCraft/* `
-            -DestinationPath BetterCraft-Windows.zip `
-            -Force
+          $root = $env:PROJECT_DIR
+          $dist = "release/BetterCraft"
 
-      # 10. Upload
-      - name: Upload executable
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+          Copy-Item "$root/*" $dist -Recurse -Force
+
+          if (!(Test-Path "$dist/build/BetterCraft.exe")) {
+              throw "Executable was not generated."
+          }
+
+          # Copy runtime DLL dependencies.
+          $dlls = @(
+              "SDL2.dll",
+              "libwinpthread-1.dll",
+              "libgcc_s_seh-1.dll",
+              "libstdc++-6.dll",
+              "glew32.dll"
+          )
+
+          foreach ($dll in $dlls) {
+              $source = "C:/msys64/mingw64/bin/$dll"
+
+              if (Test-Path $source) {
+                  Copy-Item $source $dist -Force
+              }
+          }
+
+          Write-Host "Release folder prepared."
+
+      - name: Upload Windows build
         uses: actions/upload-artifact@v4
         with:
           name: BetterCraft-Windows
-          path: BetterCraft-Windows.zip
-          retention-days: 30
+          path: release/BetterCraft/
+          if-no-files-found: error
+          retention-days: 14
