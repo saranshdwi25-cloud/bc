@@ -431,7 +431,6 @@ jobs:
       # --------------------------------------------------
       # 8. COPY REQUIRED DLL FILES
       # --------------------------------------------------
-
       - name: Copy runtime DLLs
         shell: msys2 {0}
         run: |
@@ -439,6 +438,7 @@ jobs:
 
           for dll in \
             SDL2.dll \
+            SDL3.dll \
             glew32.dll \
             libwinpthread-1.dll \
             libgcc_s_seh-1.dll \
@@ -446,10 +446,12 @@ jobs:
           do
             if [ -f "/mingw64/bin/$dll" ]; then
               cp "/mingw64/bin/$dll" .
+              echo "Copied $dll"
+            else
+              echo "ERROR: Missing $dll"
+              exit 1
             fi
           done
-
-          echo "Runtime DLL copy completed."
 
       # --------------------------------------------------
       # 9. CREATE LAUNCHER
