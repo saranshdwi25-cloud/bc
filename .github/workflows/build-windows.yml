@@ -1,0 +1,205 @@
+name: BetterCraft - Windows Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build BetterCraft EXE
+    runs-on: windows-latest
+
+    steps:
+      # 1. Download repository
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. Install compiler and SDL2
+      - name: Install MSYS2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-SDL2
+
+      # 3. Extract latest project ZIP
+      - name: Extract BetterCraft
+        shell: pwsh
+        run: |
+          $zip = "betterCraft_AutoScreenResolution.zip"
+
+          if (!(Test-Path $zip)) {
+            throw "Project ZIP not found!"
+          }
+
+          Expand-Archive $zip extracted -Force
+
+          if (!(Test-Path "extracted/betterCraft/main.cpp")) {
+            throw "main.cpp missing!"
+          }
+
+      # 4. Apply Windows compatibility fixes
+      - name: Apply Windows patches
+        shell: pwsh
+        run: |
+
+          $root = "extracted/betterCraft"
+
+          # Windows compatibility header
+          @'
+          #pragma once
+          #ifndef NOMINMAX
+          #define NOMINMAX
+          #endif
+          #include <windows.h>
+          #undef near
+          #undef far
+          #include <direct.h>
+          #define mkdir(path, mode) _mkdir(path)
+          '@ | Set-Content "$root/win_compat.h"
+
+          # Preserve Android crash handler.
+          $crash = Get-Content "$root/crash_guard.h" -Raw
+
+          $windowsCrash = @'
+          #ifdef _WIN32
+          #pragma once
+          #include <windows.h>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <exception>
+
+          namespace CrashGuard {
+          inline const char* currentStage = "start";
+
+          inline void stage(const char* s) {
+              currentStage = s;
+          }
+
+          inline LONG WINAPI handler(EXCEPTION_POINTERS* p) {
+              FILE* f = std::fopen("betterCraft.log", "a");
+              if (f) {
+                  std::fprintf(f,
+                      "[CRASH] Exception 0x%08lX stage=%s\n",
+                      p->ExceptionRecord->ExceptionCode,
+                      currentStage);
+                  std::fclose(f);
+              }
+              return EXCEPTION_EXECUTE_HANDLER;
+          }
+
+          inline void terminateHandler() {
+              FILE* f = std::fopen("betterCraft.log", "a");
+              if (f) {
+                  std::fprintf(f,
+                      "[CRASH] Unhandled exception stage=%s\n",
+                      currentStage);
+                  std::fclose(f);
+              }
+              std::abort();
+          }
+
+          inline void install() {
+              SetUnhandledExceptionFilter(handler);
+              std::set_terminate(terminateHandler);
+          }
+          }
+          #else
+          '@
+
+          $windowsCrash + $crash + "`n#endif`n" |
+            Set-Content "$root/crash_guard.h"
+
+          # logger.h: replace Linux-only unistd include
+          $logger = "$root/logger.h"
+          $content = Get-Content $logger -Raw
+
+          $content = $content.Replace(
+            "#include <unistd.h>",
+            "#ifdef _WIN32`n#include <direct.h>`n#define getcwd _getcwd`n#else`n#include <unistd.h>`n#endif"
+          )
+
+          Set-Content $logger $content
+
+          # horizon.h: Linux thread-priority functions
+          $horizon = "$root/rendering/horizon.h"
+          $content = Get-Content $horizon -Raw
+
+          $content = $content.Replace(
+            "#include <sys/resource.h>",
+            "#ifdef __linux__`n#include <sys/resource.h>`n#endif"
+          )
+
+          $content = $content.Replace(
+            "        setpriority(PRIO_PROCESS, 0, 10);",
+            "#ifdef __linux__`n        setpriority(PRIO_PROCESS, 0, 10);`n#endif"
+          )
+
+          Set-Content $horizon $content
+
+      # 5. Compile using MinGW
+      - name: Compile BetterCraft
+        shell: msys2 {0}
+        run: |
+          cd extracted/betterCraft
+
+          g++ \
+            -std=c++17 \
+            -O2 \
+            -DNDEBUG \
+            -D_REENTRANT \
+            -include win_compat.h \
+            -I/mingw64/include/SDL2 \
+            main.cpp \
+            -o BetterCraft.exe \
+            -lmingw32 \
+            -lSDL2main \
+            -lSDL2 \
+            -lopengl32 \
+            -lwinmm \
+            -limm32 \
+            -lole32 \
+            -loleaut32 \
+            -lversion \
+            -luuid \
+            -pthread \
+            -static-libgcc \
+            -static-libstdc++
+
+          if [ ! -f BetterCraft.exe ]; then
+            echo "BUILD FAILED!"
+            exit 1
+          fi
+
+          echo "BUILD SUCCESSFUL!"
+
+      # 6. Bundle SDL2
+      - name: Bundle runtime
+        shell: msys2 {0}
+        run: |
+          cp /mingw64/bin/SDL2.dll extracted/betterCraft/
+
+      # 7. Package game
+      - name: Package Windows game
+        shell: pwsh
+        run: |
+          Compress-Archive `
+            -Path extracted/betterCraft/* `
+            -DestinationPath BetterCraft-Windows.zip `
+            -Force
+
+      # 8. Upload executable
+      - name: Upload Windows Build
+        uses: actions/upload-artifact@v4
+        with:
+          name: BetterCraft-Windows
+          path: BetterCraft-Windows.zip
+          retention-days: 30
