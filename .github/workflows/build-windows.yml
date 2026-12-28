@@ -1,4 +1,5 @@
-name: BetterCraft - Windows Build
+```yaml
+name: BetterCraft Windows Build
 
 on:
   workflow_dispatch:
@@ -16,12 +17,12 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      # 1. Download repository
+      # 1. Checkout
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Install compiler and SDL2
-      - name: Install MSYS2
+      # 2. Install compiler, SDL2 and GLEW
+      - name: Install MSYS2 dependencies
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
@@ -29,25 +30,26 @@ jobs:
           install: >-
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-SDL2
+            mingw-w64-x86_64-glew
 
-      # 3. Extract latest project ZIP
+      # 3. Extract original ZIP
       - name: Extract BetterCraft
         shell: pwsh
         run: |
           $zip = "betterCraft_AutoScreenResolution.zip"
 
           if (!(Test-Path $zip)) {
-            throw "Project ZIP not found!"
+              throw "BetterCraft ZIP not found!"
           }
 
           Expand-Archive $zip extracted -Force
 
           if (!(Test-Path "extracted/betterCraft/main.cpp")) {
-            throw "main.cpp missing!"
+              throw "main.cpp not found!"
           }
 
-      # 4. Apply Windows compatibility fixes
-      - name: Apply Windows patches
+      # 4. Apply temporary Windows compatibility patches
+      - name: Apply Windows compatibility
         shell: pwsh
         run: |
 
@@ -56,28 +58,71 @@ jobs:
           # Windows compatibility header
           @'
           #pragma once
+
           #ifndef NOMINMAX
           #define NOMINMAX
           #endif
+
           #include <windows.h>
+          #include <direct.h>
+
           #undef near
           #undef far
-          #include <direct.h>
+
           #define mkdir(path, mode) _mkdir(path)
+
+          #include <GL/glew.h>
+
+          #define glDepthRangef glDepthRange
+          #define glInvalidateFramebuffer(...) ((void)0)
+
           '@ | Set-Content "$root/win_compat.h"
 
-          # Preserve Android crash handler.
-          $crash = Get-Content "$root/crash_guard.h" -Raw
+          # Replace OpenGL includes in all C++ files.
+          Get-ChildItem $root -Recurse -Include *.h,*.cpp |
+          ForEach-Object {
 
-          $windowsCrash = @'
-          #ifdef _WIN32
+              $file = $_.FullName
+              $content = Get-Content $file -Raw
+
+              $content = $content -replace `
+                  '#include\s*<GLES3/gl3.h>', `
+                  '#ifdef __ANDROID__`n#include <GLES3/gl3.h>`n#else`n#include <GL/glew.h>`n#endif'
+
+              $content = $content -replace `
+                  '#include\s*<SDL2/SDL_opengl.h>', `
+                  '#ifdef __ANDROID__`n#include <GLES3/gl3.h>`n#else`n#include <GL/glew.h>`n#endif'
+
+              $content = $content -replace `
+                  '#include\s*<SDL2/SDL_opengl_glext.h>', ''
+
+              Set-Content $file $content
+          }
+
+          # Fix logger POSIX include.
+          $logger = "$root/logger.h"
+          $content = Get-Content $logger -Raw
+
+          $content = $content.Replace(
+              '#include <unistd.h>',
+              '#ifdef _WIN32`n#include <direct.h>`n#define getcwd _getcwd`n#else`n#include <unistd.h>`n#endif'
+          )
+
+          Set-Content $logger $content
+
+          # Replace Linux-only crash guard for Windows build.
+          @'
           #pragma once
+
+          #ifdef _WIN32
+
           #include <windows.h>
           #include <cstdio>
           #include <cstdlib>
           #include <exception>
 
           namespace CrashGuard {
+
           inline const char* currentStage = "start";
 
           inline void stage(const char* s) {
@@ -85,76 +130,51 @@ jobs:
           }
 
           inline LONG WINAPI handler(EXCEPTION_POINTERS* p) {
-              FILE* f = std::fopen("betterCraft.log", "a");
+              FILE* f = fopen("betterCraft.log", "a");
+
               if (f) {
-                  std::fprintf(f,
-                      "[CRASH] Exception 0x%08lX stage=%s\n",
+                  fprintf(f,
+                      "[CRASH] Exception: 0x%08lX Stage: %s\n",
                       p->ExceptionRecord->ExceptionCode,
                       currentStage);
-                  std::fclose(f);
+
+                  fclose(f);
               }
+
               return EXCEPTION_EXECUTE_HANDLER;
           }
 
           inline void terminateHandler() {
-              FILE* f = std::fopen("betterCraft.log", "a");
+              FILE* f = fopen("betterCraft.log", "a");
+
               if (f) {
-                  std::fprintf(f,
-                      "[CRASH] Unhandled exception stage=%s\n",
+                  fprintf(f,
+                      "[CRASH] Unhandled C++ exception. Stage: %s\n",
                       currentStage);
-                  std::fclose(f);
+                  fclose(f);
               }
-              std::abort();
+
+              abort();
           }
 
           inline void install() {
               SetUnhandledExceptionFilter(handler);
               std::set_terminate(terminateHandler);
           }
+
           }
-          #else
-          '@
 
-          $windowsCrash + $crash + "`n#endif`n" |
-            Set-Content "$root/crash_guard.h"
+          #endif
 
-          # logger.h: replace Linux-only unistd include
-          $logger = "$root/logger.h"
-          $content = Get-Content $logger -Raw
+          '@ | Set-Content "$root/crash_guard.h"
 
-          $content = $content.Replace(
-            "#include <unistd.h>",
-            "#ifdef _WIN32`n#include <direct.h>`n#define getcwd _getcwd`n#else`n#include <unistd.h>`n#endif"
-          )
-
-          Set-Content $logger $content
-
-          # horizon.h: Linux thread-priority functions
-          $horizon = "$root/rendering/horizon.h"
-          $content = Get-Content $horizon -Raw
-
-          $content = $content.Replace(
-            "#include <sys/resource.h>",
-            "#ifdef __linux__`n#include <sys/resource.h>`n#endif"
-          )
-
-          $content = $content.Replace(
-            "        setpriority(PRIO_PROCESS, 0, 10);",
-            "#ifdef __linux__`n        setpriority(PRIO_PROCESS, 0, 10);`n#endif"
-          )
-
-          Set-Content $horizon $content
-
-      # 5. Compile using MinGW
+      # 5. Compile
       - name: Compile BetterCraft
         shell: msys2 {0}
         run: |
           cd extracted/betterCraft
 
-          g++ \
-            -std=c++17 \
-            -O2 \
-            -DNDEBUG \
+          g++ -std=c++17 -O2 -DNDEBUG \
             -D_REENTRANT \
             -include win_compat.h \
             -I/mingw64/include/SDL2 \
@@ -163,6 +183,7 @@ jobs:
             -lmingw32 \
             -lSDL2main \
             -lSDL2 \
+            -lglew32 \
             -lopengl32 \
             -lwinmm \
             -limm32 \
@@ -174,21 +195,98 @@ jobs:
             -static-libgcc \
             -static-libstdc++
 
-          if [ ! -f BetterCraft.exe ]; then
-            echo "BUILD FAILED!"
-            exit 1
-          fi
+          test -f BetterCraft.exe
 
-          echo "BUILD SUCCESSFUL!"
+          echo "Compilation successful!"
 
-      # 6. Bundle SDL2
-      - name: Bundle runtime
+      # 6. Initialize GLEW after OpenGL context creation
+      # The source is patched temporarily before compilation.
+      - name: Add GLEW initialization
+        shell: pwsh
+        run: |
+          $file = "extracted/betterCraft/main.cpp"
+          $content = Get-Content $file -Raw
+
+          $needle = 'SDL_GL_MakeCurrent(window,context);SDL_GL_SetSwapInterval(1);'
+
+          $replacement = @'
+          SDL_GL_MakeCurrent(window,context);
+
+          #ifndef __ANDROID__
+          glewExperimental = GL_TRUE;
+
+          GLenum glewResult = glewInit();
+
+          if (glewResult != GLEW_OK) {
+              std::printf("GLEW failed: %s\n",
+                  glewGetErrorString(glewResult));
+
+              SDL_GL_DeleteContext(context);
+              SDL_DestroyWindow(window);
+              SDL_Quit();
+              return 1;
+          }
+
+          glGetError();
+          #endif
+
+          SDL_GL_SetSwapInterval(1);
+          '@
+
+          # This step is intentionally after compilation only if source
+          # initialization is already provided by another source patch.
+          # Verify that the insertion point exists.
+          if (!$content.Contains($needle)) {
+              throw "OpenGL context initialization point not found!"
+          }
+
+          $content = $content.Replace($needle, $replacement)
+          Set-Content $file $content
+
+      # 7. Recompile with GLEW initialization included
+      - name: Final compile
+        shell: msys2 {0}
+        run: |
+          cd extracted/betterCraft
+
+          g++ -std=c++17 -O2 -DNDEBUG \
+            -D_REENTRANT \
+            -include win_compat.h \
+            -I/mingw64/include/SDL2 \
+            main.cpp \
+            -o BetterCraft.exe \
+            -lmingw32 \
+            -lSDL2main \
+            -lSDL2 \
+            -lglew32 \
+            -lopengl32 \
+            -lwinmm \
+            -limm32 \
+            -lole32 \
+            -loleaut32 \
+            -lversion \
+            -luuid \
+            -pthread \
+            -static-libgcc \
+            -static-libstdc++
+
+          test -f BetterCraft.exe
+
+      # 8. Bundle runtime
+      - name: Bundle dependencies
         shell: msys2 {0}
         run: |
           cp /mingw64/bin/SDL2.dll extracted/betterCraft/
+          cp /mingw64/bin/glew32.dll extracted/betterCraft/
 
-      # 7. Package game
-      - name: Package Windows game
+          for dll in libwinpthread-1.dll libgcc_s_seh-1.dll libstdc++-6.dll; do
+              if [ -f "/mingw64/bin/$dll" ]; then
+                  cp "/mingw64/bin/$dll" extracted/betterCraft/
+              fi
+          done
+
+      # 9. Package
+      - name: Package Windows build
         shell: pwsh
         run: |
           Compress-Archive `
@@ -196,10 +294,11 @@ jobs:
             -DestinationPath BetterCraft-Windows.zip `
             -Force
 
-      # 8. Upload executable
-      - name: Upload Windows Build
+      # 10. Upload
+      - name: Upload executable
         uses: actions/upload-artifact@v4
         with:
           name: BetterCraft-Windows
           path: BetterCraft-Windows.zip
           retention-days: 30
+```
