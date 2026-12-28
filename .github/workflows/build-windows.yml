@@ -1,4 +1,3 @@
-```yaml
 name: BetterCraft Windows Build
 
 on:
@@ -572,4 +571,3 @@ jobs:
             "### Package: BetterCraft-Windows.zip" |
               Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
           }
-```
