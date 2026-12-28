@@ -300,4 +300,3 @@ jobs:
           name: BetterCraft-Windows
           path: BetterCraft-Windows.zip
           retention-days: 30
-```
